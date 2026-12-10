@@ -20,22 +20,14 @@
  */
 
 import fs from 'fs';
+import http from 'node:http';
 import path from 'path';
-import { loadConfig, DATA_DIR } from '../src/lib/config.js';
+import { loadConfig, DATA_DIR, SEND_SOCKET } from '../src/lib/config.js';
 import { safeId } from '../src/lib/ids.js';
 import { parseMarkdownStyles, splitStyledMessage } from '../src/lib/markdown-styles.js';
+import { readSendInput } from '../src/lib/outbound-attachments.js';
 
 const MAX_LENGTH = 2000;
-
-const args = process.argv.slice(2);
-if (args.length < 1) {
-  console.error('Usage: send.js <endpoint_id> [message]');
-  console.error('       echo "message" | send.js <endpoint_id>');
-  process.exit(1);
-}
-
-const endpointRaw = args[0];
-const cliMessage = args.slice(1).join(' ');
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -90,48 +82,49 @@ try {
   process.exit(1);
 }
 
+function postToService(route, payload, timeout) {
+  const body = JSON.stringify(payload);
+  const address = process.env.ZYLOS_DIR === '/zylos'
+    ? { socketPath: SEND_SOCKET }
+    : { hostname: '127.0.0.1', port: internalPort };
+  return new Promise((resolve, reject) => {
+    const request = http.request({
+      ...address,
+      path: route,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+        'X-Internal-Token': internalToken
+      },
+      signal: AbortSignal.timeout(timeout)
+    }, response => {
+      response.on('error', reject);
+      response.on('end', () => {
+        if (response.statusCode >= 200 && response.statusCode < 300) resolve();
+        else reject(new Error(`Service returned ${response.statusCode}`));
+      });
+      response.resume();
+    });
+    request.on('error', reject);
+    request.end(body);
+  });
+}
+
 async function recordOutgoing(chatId, text) {
   try {
-    const body = JSON.stringify({ chatId, text: text.substring(0, 500) });
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    await fetch(`http://127.0.0.1:${internalPort}/internal/record-outgoing`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Internal-Token': internalToken },
-      body,
-      signal: controller.signal
-    });
-    clearTimeout(timer);
+    await postToService('/internal/record-outgoing', { chatId, text: text.substring(0, 500) }, 5000);
   } catch {}
 }
 
-async function sendViaService(chatId, action) {
-  const body = JSON.stringify({ chatId, action });
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30000);
-  const resp = await fetch(`http://127.0.0.1:${internalPort}/internal/send`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Internal-Token': internalToken },
-    body,
-    signal: controller.signal
-  });
-  clearTimeout(timer);
-  if (!resp.ok) throw new Error(`Service returned ${resp.status}`);
-  return resp.json();
+function sendViaService(chatId, action, timeout = 30000) {
+  return postToService('/internal/send', { chatId, action }, timeout);
 }
 
 async function clearThinking(correlationId) {
   if (!correlationId) return;
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    await fetch(`http://127.0.0.1:${internalPort}/internal/clear-thinking`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Internal-Token': internalToken },
-      body: JSON.stringify({ correlationId }),
-      signal: controller.signal
-    });
-    clearTimeout(timer);
+    await postToService('/internal/clear-thinking', { correlationId }, 5000);
   } catch {}
 }
 
@@ -139,16 +132,23 @@ function sleep(ms) {
   return new Promise(r => setTimeout(r, ms));
 }
 
-async function main() {
-  const stdinData = await readStdin();
-  const message = stdinData.trim() || cliMessage;
+function textChunks(message) {
+  const textMode = String(config.message?.textMode || 'markdown').trim().toLowerCase();
+  const styled = textMode === 'plain'
+    ? { text: message, styles: [] }
+    : parseMarkdownStyles(message);
+  return splitStyledMessage(styled.text, styled.styles, MAX_LENGTH);
+}
 
-  if (!message) {
+async function main() {
+  const { endpoint, message, attachments } = readSendInput(process.argv.slice(2), await readStdin());
+
+  if (!message && !attachments) {
     console.error('Error: no message provided');
     process.exit(1);
   }
 
-  const parsed = parseEndpoint(endpointRaw);
+  const parsed = parseEndpoint(endpoint);
   const chatId = parsed.chatId;
   const correlationId = parsed.req || null;
   const threadType = parsed.type === 'group' ? 'group' : 'dm';
@@ -159,6 +159,21 @@ async function main() {
   }
 
   try {
+    if (attachments) {
+      const chunks = textChunks(message);
+      await clearThinking(correlationId);
+      await sendViaService(chatId, {
+        type: 'attachment', attachments, chunks, quote: parsed.msg, threadType
+      }, 30000 * (attachments.length + chunks.length));
+      markTypingDone(correlationId);
+      if (chunks.length) await recordOutgoing(chatId, message);
+      for (const { kind, name } of attachments) {
+        await recordOutgoing(chatId, kind === 'image' ? '[sent a photo]' : `[sent a file: ${name}]`);
+      }
+      console.log('Attachments sent successfully');
+      return;
+    }
+
     if (message.trim() === '[SKIP]') {
       await clearThinking(correlationId);
       markTypingDone(correlationId);
@@ -173,9 +188,13 @@ async function main() {
       if (!fs.existsSync(filePath)) throw new Error(`File not found: ${filePath}`);
 
       await clearThinking(correlationId);
+      const staged = filePath.startsWith('/zylos/data/.c4-outbound/');
       await sendViaService(chatId, {
         type: 'attachment',
-        filePath,
+        ...(staged ? {
+          attachments: [{ kind: isImage ? 'image' : 'file', path: filePath, name: path.basename(filePath) }],
+          chunks: []
+        } : { filePath }),
         threadType
       });
 
@@ -224,11 +243,7 @@ async function main() {
 
     // Text message
     await clearThinking(correlationId);
-    const textMode = String(config.message?.textMode || 'markdown').trim().toLowerCase();
-    const styled = textMode === 'plain'
-      ? { text: message, styles: [] }
-      : parseMarkdownStyles(message);
-    const chunks = splitStyledMessage(styled.text, styled.styles, MAX_LENGTH);
+    const chunks = textChunks(message);
 
     for (let i = 0; i < chunks.length; i++) {
       await sendViaService(chatId, {
@@ -253,4 +268,7 @@ async function main() {
   }
 }
 
-main();
+main().catch(err => {
+  console.error(`Error: ${err.message}`);
+  process.exitCode = 1;
+});

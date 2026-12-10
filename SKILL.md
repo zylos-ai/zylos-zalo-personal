@@ -41,6 +41,11 @@ config:
 
 dependencies:
   - comm-bridge
+
+c4:
+  delivery: stdin
+c4_capabilities:
+  attachments: true
 ---
 
 # Zalo Personal
@@ -85,6 +90,9 @@ overlap, so nested inline styles and inline emphasis inside styled list lines ar
 flattened into non-overlapping ranges.
 
 ## Media Messages
+
+Send images and files per the comm-bridge rules. Zalo Personal sends any text
+first, then each attachment as a separate native message in the original order.
 
 ```bash
 # Send image

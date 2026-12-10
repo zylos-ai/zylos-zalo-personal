@@ -28,6 +28,7 @@
     "node": ">=20.0.0"
   },
   "dependencies": {
+    "image-size": "^2.3.0",
     "zca-js": "^2.1.2"
   }
 }

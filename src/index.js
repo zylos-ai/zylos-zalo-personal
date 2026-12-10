@@ -17,7 +17,7 @@ import path from 'path';
 import dns from 'dns/promises';
 import { Zalo, LoginQRCallbackEventType, ThreadType, Reactions } from 'zca-js';
 
-import { loadConfig, saveConfig, DATA_DIR } from './lib/config.js';
+import { loadConfig, saveConfig, DATA_DIR, SEND_SOCKET } from './lib/config.js';
 import {
   hasOwner, bindOwner, isOwner, isDmAllowed,
   isGroupAllowed, isGroupSenderAllowed, getGroupConfig, getGroupMode, isGroupActionAllowed, registerGroup
@@ -51,6 +51,7 @@ import {
 import { createGroupMembersCache, getGroupMembers } from './lib/group-members.js';
 import { buildReplyTo, cacheKeysForMessage, cacheRecordFromMessage } from './lib/reply-to.js';
 import { safeId } from './lib/ids.js';
+import { sendAttachments } from './lib/send-attachments.js';
 
 const VERSION = (() => {
   try {
@@ -65,6 +66,25 @@ const SESSIONS_DIR = path.join(DATA_DIR, 'sessions');
 const MEDIA_DIR = path.join(DATA_DIR, 'media');
 const CREDENTIALS_PATH = path.join(SESSIONS_DIR, 'credentials.json');
 const INTERNAL_TOKEN_PATH = path.join(SESSIONS_DIR, '.internal-token');
+
+async function sendTextAction(action, chatId, threadType) {
+  const content = { msg: action.text };
+  if (Array.isArray(action.styles) && action.styles.length) content.styles = action.styles;
+  if (action.quote) {
+    const quote = typeof action.quote === 'object' && action.quote.msgId
+      ? action.quote
+      : messageCache.get(String(action.quote));
+    if (quote) {
+      try {
+        await api.sendMessage({ ...content, quote }, chatId, threadType);
+        return;
+      } catch (err) {
+        console.warn(`[zalo-personal] Quote-reply failed (${err.message}), falling back to plain text`);
+      }
+    }
+  }
+  await api.sendMessage(content, chatId, threadType);
+}
 
 fs.mkdirSync(SESSIONS_DIR, { recursive: true, mode: 0o700 });
 fs.mkdirSync(MEDIA_DIR, { recursive: true, mode: 0o700 });
@@ -1178,6 +1198,7 @@ function timingSafeTokenEqual(a, b) {
   return crypto.timingSafeEqual(aPadded, bPadded) && aBuf.length === bBuf.length;
 }
 let internalServer = null;
+let sandboxSendServer = null;
 
 function getOrCreateInternalToken() {
   try {
@@ -1193,7 +1214,7 @@ function getOrCreateInternalToken() {
 function startInternalServer() {
   const internalToken = getOrCreateInternalToken();
 
-  internalServer = http.createServer((req, res) => {
+  const handleRequest = async (req, res, sandboxSend = false) => {
     const requestUrl = new URL(req.url, 'http://127.0.0.1');
     const requestPath = requestUrl.pathname;
 
@@ -1241,6 +1262,10 @@ function startInternalServer() {
         try {
           const { chatId, action } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           if (!chatId || !action) { res.writeHead(400).end('missing fields'); return; }
+          if (sandboxSend && !['text', 'attachment', 'voice', 'sendSticker', 'link'].includes(action.type)) {
+            res.writeHead(403).end('action not allowed through the sandbox send socket');
+            return;
+          }
           if (!api) { res.writeHead(503).end('not connected'); return; }
 
           const threadType = action.threadType === 'group' ? ThreadType.Group : ThreadType.User;
@@ -1254,31 +1279,20 @@ function startInternalServer() {
           }
 
           if (action.type === 'text') {
-            let quoteObj = null;
-            const styles = Array.isArray(action.styles) && action.styles.length > 0
-              ? action.styles
-              : undefined;
-            const messageContent = styles
-              ? { msg: action.text, styles }
-              : { msg: action.text };
-            if (action.quote) {
-              if (typeof action.quote === 'object' && action.quote.msgId) {
-                quoteObj = action.quote;
-              } else {
-                const cached = messageCache.get(String(action.quote));
-                if (cached) quoteObj = cached;
-              }
+            await sendTextAction(action, chatId, threadType);
+            res.writeHead(200).end(JSON.stringify({ ok: true }));
+          } else if (action.type === 'attachment' && Object.hasOwn(action, 'attachments')) {
+            if (threadType === ThreadType.Group && action.chunks.length
+              && !isGroupActionAllowed(config, chatId, 'text')) {
+              res.writeHead(403).end(JSON.stringify({ ok: false, error: 'text not allowed for group' }));
+              return;
             }
-            if (quoteObj) {
-              try {
-                await api.sendMessage({ ...messageContent, quote: quoteObj }, chatId, threadType);
-              } catch (quoteErr) {
-                console.warn(`[zalo-personal] Quote-reply failed (${quoteErr.message}), falling back to plain text`);
-                await api.sendMessage(messageContent, chatId, threadType);
-              }
-            } else {
-              await api.sendMessage(messageContent, chatId, threadType);
-            }
+            await sendAttachments({
+              action,
+              dataDir: DATA_DIR,
+              sendText: chunk => sendTextAction(chunk, chatId, threadType),
+              sendFile: source => api.sendMessage({ msg: '', attachments: [source] }, chatId, threadType)
+            });
             res.writeHead(200).end(JSON.stringify({ ok: true }));
           } else if (action.type === 'attachment') {
             const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
@@ -1438,8 +1452,29 @@ function startInternalServer() {
     }
 
     res.writeHead(404).end();
-  });
+  };
 
+  internalServer = http.createServer(handleRequest);
+  internalServer.once('listening', () => {
+    // The loopback listener is outside the sandbox's network namespace.
+    try {
+      if (fs.lstatSync(SEND_SOCKET, { throwIfNoEntry: false })?.isSocket()) fs.unlinkSync(SEND_SOCKET);
+    } catch (err) {
+      console.error(`[zalo-personal] Could not clear stale send socket: ${err.message}`);
+      return;
+    }
+    sandboxSendServer = http.createServer((req, res) => {
+      if (req.method === 'POST' && ['/internal/send', '/internal/record-outgoing', '/internal/clear-thinking'].includes(req.url)) {
+        handleRequest(req, res, true);
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+    sandboxSendServer.on('error', err => {
+      console.error(`[zalo-personal] Sandbox send socket failed: ${err.message}`);
+    });
+    sandboxSendServer.listen(SEND_SOCKET);
+  });
   let portRetries = 0;
   internalServer.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {
@@ -1586,6 +1621,7 @@ function shutdown() {
 
   if (api?.listener) api.listener.stop();
   if (internalServer) internalServer.close();
+  if (sandboxSendServer) sandboxSendServer.close();
 
   setTimeout(() => process.exit(0), 1000);
 }

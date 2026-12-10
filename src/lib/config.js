@@ -2,7 +2,10 @@ import fs from 'fs';
 import path from 'path';
 
 const HOME = process.env.HOME;
-export const DATA_DIR = path.join(HOME, 'zylos/components/zalo-personal');
+export const DATA_DIR = process.env.ZYLOS_DIR === '/zylos'
+  ? process.env.ZYLOS_DATA_DIR || '/zylos/data'
+  : path.join(HOME, 'zylos/components/zalo-personal');
+export const SEND_SOCKET = path.join(DATA_DIR, 'sessions', 'send.sock');
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 
 export function freshDefaults() {
